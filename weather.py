@@ -1,3 +1,4 @@
+import logging
 import requests
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -10,6 +11,7 @@ PM25_URL = "https://api-open.data.gov.sg/v2/real-time/api/pm25"
 
 TIMEOUT = 10
 SINGAPORE_TZ = ZoneInfo("Asia/Singapore")
+logger = logging.getLogger(__name__)
 
 # Representative NEA forecast areas for the four regions.
 # The 2-hour API gives area-level forecasts, while the 24-hour API
@@ -233,18 +235,75 @@ def _summarize_24hour(data):
     }
 
 
+def _fetch_summary(endpoint, fetch, summarize, has_data, fallback):
+    try:
+        summary = summarize(fetch())
+    except (
+        requests.RequestException,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+    ):
+        logger.warning("Unable to retrieve data from NEA endpoint %s", endpoint, exc_info=True)
+        return fallback, False
+
+    if not has_data(summary):
+        logger.warning("NEA endpoint %s returned no data", endpoint)
+        return fallback, False
+
+    return summary, True
+
+
 def get_singapore_weather():
     """Fetch and combine NEA's weather and air quality updates."""
-    two_hour = _summarize_2hour(get_2hour_weather())
-    twenty_four_hour = _summarize_24hour(get_24hour_weather())
-    psi = _summarize_psi(get_psi_weather())
-    pm25 = _summarize_pm25(get_pm25_weather())
+    two_hour, two_hour_ok = _fetch_summary(
+        "2-hour forecast",
+        get_2hour_weather,
+        _summarize_2hour,
+        lambda summary: any(
+            forecast != "Unavailable"
+            for forecast in summary.get("regions", {}).values()
+        ),
+        {},
+    )
+    twenty_four_hour, twenty_four_hour_ok = _fetch_summary(
+        "24-hour forecast",
+        get_24hour_weather,
+        _summarize_24hour,
+        lambda summary: bool(
+            summary.get("periods")
+            or summary.get("temperature")
+            or summary.get("humidity")
+            or summary.get("wind")
+            or summary.get("general_forecast")
+        ),
+        {"periods": []},
+    )
+    psi, psi_ok = _fetch_summary(
+        "PSI",
+        get_psi_weather,
+        _summarize_psi,
+        lambda summary: bool(summary.get("regions")),
+        {"regions": {}},
+    )
+    pm25, pm25_ok = _fetch_summary(
+        "PM2.5",
+        get_pm25_weather,
+        _summarize_pm25,
+        lambda summary: bool(summary.get("regions")),
+        {"regions": {}},
+    )
 
     return {
         "two_hour": two_hour,
         "twenty_four_hour": twenty_four_hour,
         "psi": psi,
         "pm25": pm25,
+        "data_unavailable": not all(
+            (two_hour_ok, twenty_four_hour_ok, psi_ok, pm25_ok)
+        ),
     }
 
 
@@ -285,6 +344,12 @@ def format_singapore_weather(weather):
         "",
         f"🕐 2-hour forecast: {valid_text}",
     ]
+
+    if weather.get("data_unavailable"):
+        lines.extend([
+            "",
+            "⚠️ NEA APIs are having some issues; some weather data may be unavailable.",
+        ])
 
     if updated:
         try:
